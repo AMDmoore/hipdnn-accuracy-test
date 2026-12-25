@@ -118,6 +118,77 @@ def load_chat_template(model_dir: str) -> Optional[str]:
     return None
 
 
+def load_special_tokens(model_dir: str) -> dict:
+    """Read bos_token / eos_token strings from tokenizer_config.json if present."""
+    tok_cfg_path = Path(model_dir) / "tokenizer_config.json"
+    if not tok_cfg_path.is_file():
+        return {}
+    with open(tok_cfg_path, "r", encoding="utf-8") as f:
+        tok_cfg = json.load(f)
+    tokens = {}
+    for key in ("bos_token", "eos_token"):
+        val = tok_cfg.get(key)
+        if isinstance(val, dict):
+            val = val.get("content")
+        if isinstance(val, str):
+            tokens[key] = val
+    return tokens
+
+
+def _render_chat_template_jinja2(
+    template_str: str, messages: list, special_tokens: Optional[dict] = None
+) -> str:
+    """Fallback renderer when OGA's built-in minja parser cannot parse the template."""
+    import time
+    import jinja2
+
+    def raise_exception(message: str) -> None:
+        raise jinja2.TemplateError(message)
+
+    env = jinja2.Environment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=["jinja2.ext.loopcontrols"],
+    )
+    env.globals.update(
+        raise_exception=raise_exception,
+        strftime_now=lambda fmt: time.strftime(fmt),
+    )
+    cleaned = (
+        template_str.replace("{%- generation %}", "")
+        .replace("{%- endgeneration %}", "")
+        .replace("{% generation %}", "")
+        .replace("{% endgeneration %}", "")
+    )
+    template = env.from_string(cleaned)
+    return template.render(
+        messages=messages,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        **(special_tokens or {}),
+    )
+
+
+def _ensure_reply_slot(prompt_str: str, template_str: Optional[str]) -> str:
+    """Close an open assistant channel header into the user-reply slot.
+
+    Some chat templates end ``add_generation_prompt=True`` with a bare
+    ``<|start|>assistant`` and let the model emit the recipient channel
+    (e.g. `` to=self<|message|>`` for reasoning vs `` to=user<|message|>`` for
+    the final answer), ignoring ``enable_thinking=False``. Without closing the
+    header into the user channel, ``p0`` scores the caption's first word
+    against the channel-selection slot and yields an artificially huge NLL.
+    """
+    if (
+        prompt_str.endswith("<|start|>assistant")
+        and template_str is not None
+        and "<|start|>assistant to=" in template_str
+        and "<|message|>" in template_str
+    ):
+        return prompt_str + " to=user<|message|>"
+    return prompt_str
+
+
 def build_messages(instruction: str, with_image: bool = True) -> list:
     """Build a one-turn user message in HF chat-template format.
 
@@ -261,6 +332,8 @@ class VlmPplScorer:
         self.tokenizer = og.Tokenizer(self.model)
         self.processor = self.model.create_multimodal_processor()
         self.template_str = load_chat_template(model_dir)
+        self.special_tokens = load_special_tokens(model_dir)
+        self._warned_jinja_fallback = False
         # With thinking on, the reply starts with a reasoning block, so a
         # caption would be scored against the wrong slot. Templates that do not
         # read the variable ignore it.
@@ -282,8 +355,23 @@ class VlmPplScorer:
         template_kwargs = {"add_generation_prompt": True}
         if self.template_str is not None:
             template_kwargs["template_str"] = self.template_str
-        prompt_str = self.tokenizer.apply_chat_template(
-            json.dumps(messages), **template_kwargs)
+        try:
+            prompt_str = self.tokenizer.apply_chat_template(
+                json.dumps(messages), **template_kwargs)
+        except RuntimeError as e:
+            if self.template_str is None:
+                raise
+            if not self._warned_jinja_fallback:
+                first_line = str(e).splitlines()[0] if str(e) else repr(e)
+                print(
+                    f"[warn] OGA apply_chat_template failed ({first_line}); "
+                    "falling back to jinja2",
+                    file=sys.stderr,
+                )
+                self._warned_jinja_fallback = True
+            prompt_str = _render_chat_template_jinja2(
+                self.template_str, messages, self.special_tokens)
+        prompt_str = _ensure_reply_slot(prompt_str, self.template_str)
 
         # The processor expands the image placeholder into one token per patch,
         # so prompt_len must be measured from its output.
